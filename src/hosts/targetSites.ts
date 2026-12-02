@@ -5,8 +5,8 @@
  *   - src/hosts/WebPageHost.ts  —— tabs.query 的 url 过滤
  *   - scripts/build/extension.ts —— manifest 的 host_permissions / content_scripts.matches
  *
- * 注意：localhost 与 127.0.0.1 是不同 origin；带 www 与不带 www 也是不同 origin，
- * 四个都要写，否则匹配不上就等同于「网站没打开」。
+ * 注意：localhost 与 127.0.0.1 是不同 origin；带 www 与不带 www 也是不同 origin。
+ * `.best` 与 `.cn` 是两个注册域，各自都要写，否则匹配不上就等同于「网站没打开」。
  *
  * 本机两条**不带端口**：匹配模式里的端口既不被 Firefox 接受（整个扩展加载失败），
  * 也钉不住开发现场 —— Vite 的 strictPort 是 false，5199 被占时会顺延；
@@ -18,6 +18,8 @@ export const TARGET_SITE_PATTERNS: string[] = [
   'http://127.0.0.1/*',
   'https://www.998244353.best/*',
   'https://998244353.best/*',
+  'https://www.998244353.cn/*',
+  'https://998244353.cn/*',
 ];
 
 /**
