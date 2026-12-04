@@ -12,7 +12,8 @@ import { browser } from './utils/browser';
  *     回 cp-fill-code-result）、cp-cf-check（问「这个浏览器在 Codeforces 上登的是不是你填的
  *     那个 handle」，回 cp-cf-check-result）、cp-submit（请扩展把当前文件提交到 Codeforces，
  *     回 cp-submit-result）、cp-contest-states / cp-register / cp-start-virtual /
- *     cp-unofficial-rank（比赛动作，回各自那条 *-result，2026-10-26 加）
+ *     cp-unofficial-rank（比赛动作，回各自那条 *-result，2026-10-26 加）、
+ *     cp-migrate-push / peek / pull / clear（跨域名迁移，回各自那条 *-result，2026-12 加）
  *
  * 信封格式（与网站侧 src/composables/useCompanionBridge.js 约定一致）：
  *   扩展 -> 页面 { source: 'competitive-companion', type, ... }
@@ -24,7 +25,9 @@ import { browser } from './utils/browser';
  * cp-scrape-contest / cp-scrape-contest-done / cp-submit / cp-submit-result /
  * cp-submit-status / cp-contest-states / cp-contest-states-result / cp-register /
  * cp-register-result / cp-start-virtual / cp-start-virtual-result / cp-unofficial-rank /
- * cp-unofficial-rank-result）2026-10-01 与网站一起从 `cph-` 前缀改成 `cp-`。改任何一条都必须
+ * cp-unofficial-rank-result / cp-migrate-push / cp-migrate-push-result / cp-migrate-peek /
+ * cp-migrate-peek-result / cp-migrate-pull / cp-migrate-pull-result / cp-migrate-clear /
+ * cp-migrate-clear-result）2026-10-01 与网站一起从 `cph-` 前缀改成 `cp-`。改任何一条都必须
  * 同步改网站侧 useCompanionBridge.js 并同时发新版，否则新旧两边互相认不出、抓题直接失联。
  *
  * 【比赛动作这四对是 2026-10-26 新加的（扩展 2.68.0）】网页读赛程上每一场的报名状态、
@@ -42,6 +45,11 @@ import { browser } from './utils/browser';
  * contests」里每一场 VP 的开始时刻）；`cp-unofficial-rank-result` 的每条 rank 多 `score`
  * 与 `cells`（逐题格），受 `contest-unofficial-row` 保护。老扩展不带这两样，网站退回改动前的
  * 样子（VP 只靠站内记账、非正式名次只显示那句话）。
+ *
+ * 【cp-migrate-push / peek / pull / clear 是 2026-12 加（扩展 2.72.0 / 2.72.1）】网页把整份本机
+ * 快照交给扩展，在后台 session 存储里暂存；用户在另一个域名打开网站时先 peek meta、确认后
+ * 才 pull 正文并导入。快照不落盘、不上传，由网页带 snapshotId 显式清除；受 `capabilities`
+ * 里的 `data-migrate-v2` 保护。
  *
  * 【cp-submit / cp-submit-result / cp-submit-status 是 2026-10-23 新加的】网页请扩展把当前
  * 文件提交到 Codeforces（只在用户点那颗提交按钮 / 按快捷键时发生）。`cp-submit` 与
@@ -196,6 +204,15 @@ function respondToPage(event: MessageEvent): void {
         unrated?: boolean;
         /** cp-start-virtual 专用：虚拟参赛的开始时刻，毫秒时间戳（2026-11-03 加，缺省 = 现在） */
         startAt?: number;
+        /** cp-migrate-push 专用：localBackup 生成的整份 JSON 文本（2026-12 加） */
+        snapshot?: string;
+        /** cp-migrate-push 专用：快照的编码方式（2026-12 加，plain / gzip）与来源统计 */
+        encoding?: string;
+        schemaVersion?: number;
+        fileCount?: number;
+        settingCount?: number;
+        /** cp-migrate-pull / clear 专用：peek 拿到的快照 id（2026-12 加） */
+        snapshotId?: string;
       }
     | undefined;
   if (data?.source !== PAGE_SOURCE) {
@@ -344,6 +361,36 @@ function respondToPage(event: MessageEvent): void {
       .catch(() =>
         postToPage('cp-unofficial-rank-result', { requestId, ok: false, reason: 'no-tab', rankSource: '', ranks: [] }),
       );
+
+    return;
+  }
+
+  // 跨域名迁移（2026-12 加）：网页把快照递过来 / 只问 meta / 取正文 / 清除，桥只中转。
+  // 快照在后台的 session 存储里暂存，不落盘；fromOrigin 由后台按 sender.url 自己取，
+  // 不信任网页递来的值（这里也根本不转发网页给的来源）。snapshotId 由后台生成，
+  // 网页只在中转里原样带回，用来核对「这份快照还是不是当初看到的那一份」。
+  if (
+    data.type === 'cp-migrate-push' ||
+    data.type === 'cp-migrate-peek' ||
+    data.type === 'cp-migrate-pull' ||
+    data.type === 'cp-migrate-clear'
+  ) {
+    browser.runtime
+      .sendMessage({
+        action: data.type,
+        requestId,
+        // 只有 push 会带快照与统计；peek 不带；pull / clear 只带 snapshotId
+        snapshot: data.snapshot,
+        encoding: data.encoding,
+        schemaVersion: data.schemaVersion,
+        fileCount: data.fileCount,
+        settingCount: data.settingCount,
+        snapshotId: data.snapshotId,
+      })
+      .then(result => postToPage(`${data.type}-result`, { requestId, ...(result as object) }))
+      .catch(() => postToPage(`${data.type}-result`, { requestId, ok: false, reason: 'failed' }));
+
+    return;
   }
 }
 

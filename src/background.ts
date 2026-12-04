@@ -418,6 +418,9 @@ interface ExtensionInfo {
    * `submit-code`：能把网页递来的源码提交到 Codeforces，并轮询判定推回网页（2026-10-23 加，
    *  见下面 submitOnCodeforces 与 src/submitCode.ts）。站点拿不到这一条就不显示提交按钮，
    *  行为与老版本完全一致。
+   * `data-migrate-v2`：能把网页递来的整份本机快照暂存在 session 存储里，另一个域名先 peek
+   *  meta、确认后再 pull 正文（2026-12 加，见下面「跨域名迁移」那一段）。站点拿不到这一条
+   *  就不显示插件迁移入口，仍可下载 JSON 手动搬运。
    */
   capabilities: string[];
 }
@@ -447,6 +450,11 @@ const CAPABILITIES = [
   // 非正式名次能带「整行」（2026-11-03 加）：回包里多 score + cells，站点才能把 VP 自己那一行
   // 画进榜表格。只有名次数字的老扩展照旧只显示那句「含非正式：第 N 名」
   'contest-unofficial-row',
+  // 跨域名迁移（2026-12 加，2.72.1 起升为 v2）：能把网页递来的整份快照暂存在 session
+  // 存储里，另一个域名先 peek meta、确认后再 pull 正文。v2 拆成两个键并要求 snapshotId，
+  // 与 2.72.0 的旧协议不兼容，所以**不再**广告旧能力位：老站点看到 v2 不认识会退回文件导出，
+  // 新站点看到 v2 才走新链路，两边都不至于半路失联。快照不落盘、不上传，由网页显式清除
+  'data-migrate-v2',
 ];
 
 /**
@@ -1602,6 +1610,7 @@ const CF_IDENTITY_TTL = 30 * 60 * 1000;
 interface StorageArea {
   get(key: string): Promise<Record<string, unknown>>;
   set(items: Record<string, unknown>): Promise<void>;
+  remove?(keys: string | string[]): Promise<void>;
 }
 
 function sessionArea(): StorageArea | null {
@@ -1710,6 +1719,212 @@ async function syncCfIdentityFromFill(handle: string, result: FillResult): Promi
   }
 }
 
+// ------------------------------------------------------ 跨域名迁移（2026-12 加）
+//
+// 网页把 localBackup 生成的整份 JSON 交给这里，只在 session 存储里暂存；
+// 用户在另一个域名打开网站时先 peek meta、确认后才 pull 正文。**不落盘、不上传**：
+// 与上面的 CF 登录态同一条理由，而且这份数据里有工作区源码，比账号名更敏感。
+//
+// 快照 24 小时后作废；导入或放弃后由网页发 clear 显式清掉，避免下次打开又弹。
+// 存储拆成两个键：meta 只有几百字节，页面启动时 peek 只读它；正文等用户确认后再 pull。
+// 单份上限 8 MiB（按 UTF-8 真实字节）：storage.session 的全局配额是 10 MiB，
+// 留 2 MiB 给键名与扩展内其他会话数据，超了让用户走文件导出。
+const MIGRATE_META_KEY = 'migrate-meta';
+const MIGRATE_SNAPSHOT_KEY = 'migrate-snapshot';
+const MIGRATE_TTL = 24 * 60 * 60 * 1000;
+const MIGRATE_MAX_BYTES = 8 * 1024 * 1024;
+
+interface MigrateMeta {
+  /** 每次 push 由后台生成；pull / clear 必须带上并核对，防止旧标签页误读 / 误删新快照 */
+  snapshotId: string;
+  /** 来源页面的 origin，由 sender.url 取，不信网页递来的值 */
+  fromOrigin: string;
+  createdAt: number;
+  /** 来源域名自报的统计，只用于确认卡，不参与校验 */
+  fileCount: number;
+  settingCount: number;
+  /** localBackup 的版本；目标站点据此判断自己是不是太旧 */
+  schemaVersion: number;
+  /** 存入 session 的正文 UTF-8 字节数（压缩后算） */
+  byteSize: number;
+  encoding: 'plain' | 'gzip';
+}
+
+let migrateMetaMemory: MigrateMeta | null = null;
+let migrateSnapshotMemory = '';
+
+function integerOrZero(value: unknown): number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : 0;
+}
+
+function normalizeMigrateMeta(value: unknown): MigrateMeta | null {
+  const raw = value as Partial<MigrateMeta> | null | undefined;
+
+  if (raw === null || raw === undefined) {
+    return null;
+  }
+
+  if (typeof raw.snapshotId !== 'string' || raw.snapshotId.length === 0) {
+    return null;
+  }
+
+  if (typeof raw.fromOrigin !== 'string' || raw.fromOrigin.length === 0) {
+    return null;
+  }
+
+  if (raw.encoding !== 'plain' && raw.encoding !== 'gzip') {
+    return null;
+  }
+
+  return {
+    snapshotId: raw.snapshotId,
+    fromOrigin: raw.fromOrigin,
+    createdAt: typeof raw.createdAt === 'number' ? raw.createdAt : 0,
+    fileCount: integerOrZero(raw.fileCount),
+    settingCount: integerOrZero(raw.settingCount),
+    schemaVersion: integerOrZero(raw.schemaVersion),
+    byteSize: integerOrZero(raw.byteSize),
+    encoding: raw.encoding,
+  };
+}
+
+/** 只读 meta；过期时顺手把两个键都清掉 */
+async function readMigrateMeta(): Promise<MigrateMeta | null> {
+  const area = sessionArea();
+  let stored: MigrateMeta | null = migrateMetaMemory;
+
+  if (area !== null) {
+    try {
+      stored = normalizeMigrateMeta((await area.get(MIGRATE_META_KEY))[MIGRATE_META_KEY]);
+    } catch {
+      stored = migrateMetaMemory;
+    }
+  }
+
+  if (stored === null) {
+    return null;
+  }
+
+  if (Date.now() - stored.createdAt > MIGRATE_TTL) {
+    await clearMigrate();
+    return null;
+  }
+
+  return stored;
+}
+
+async function readMigrateSnapshot(): Promise<string | null> {
+  const area = sessionArea();
+  let stored = migrateSnapshotMemory;
+
+  if (area !== null) {
+    try {
+      const raw = (await area.get(MIGRATE_SNAPSHOT_KEY))[MIGRATE_SNAPSHOT_KEY];
+      stored = typeof raw === 'string' ? raw : '';
+    } catch {
+      stored = migrateSnapshotMemory;
+    }
+  }
+
+  return stored.length > 0 ? stored : null;
+}
+
+async function writeMigrate(
+  meta: MigrateMeta,
+  snapshot: string,
+): Promise<{ ok: boolean; reason?: string; meta?: MigrateMeta }> {
+  // 按 UTF-8 真实字节算：中文笔记 / 注释会让字符数严重低估实际占用
+  const byteSize = new TextEncoder().encode(snapshot).byteLength;
+
+  if (byteSize > MIGRATE_MAX_BYTES) {
+    return { ok: false, reason: 'too-large' };
+  }
+
+  const storedMeta: MigrateMeta = { ...meta, byteSize };
+
+  migrateMetaMemory = storedMeta;
+  migrateSnapshotMemory = snapshot;
+
+  const area = sessionArea();
+
+  if (area !== null) {
+    try {
+      await area.set({ [MIGRATE_META_KEY]: storedMeta, [MIGRATE_SNAPSHOT_KEY]: snapshot });
+    } catch (error) {
+      // 配额满 / 写不进去：不把这一份留在内存里当成「已收下」
+      migrateMetaMemory = null;
+      migrateSnapshotMemory = '';
+      const message = String((error as { message?: unknown })?.message ?? error).toLowerCase();
+
+      return { ok: false, reason: message.includes('quota') ? 'too-large' : 'failed' };
+    }
+  }
+
+  return { ok: true, meta: storedMeta };
+}
+
+async function clearMigrate(): Promise<void> {
+  migrateMetaMemory = null;
+  migrateSnapshotMemory = '';
+
+  const area = sessionArea();
+
+  if (area !== null) {
+    try {
+      if (typeof area.remove === 'function') {
+        await area.remove([MIGRATE_META_KEY, MIGRATE_SNAPSHOT_KEY]);
+      } else {
+        // 极老的实现没有 remove：写入 null 等价于清空这两格
+        await area.set({ [MIGRATE_META_KEY]: null, [MIGRATE_SNAPSHOT_KEY]: null });
+      }
+    } catch {
+      // 清不掉不是致命错误：最多下次打开再提示一次
+    }
+  }
+}
+
+/** snapshotId 生成：service worker 里通常有 crypto.randomUUID，退化成时间戳 + 随机串 */
+function newMigrateId(): string {
+  try {
+    return crypto.randomUUID();
+  } catch {
+    return `migrate-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  }
+}
+
+/** 来源一律从 sender.url 取，不信网页递来的值 */
+function senderOrigin(sender: Runtime.MessageSender): string {
+  const url = sender.url ?? sender.tab?.url ?? '';
+
+  try {
+    return new URL(url).origin;
+  } catch {
+    return '';
+  }
+}
+
+/** 只认两个站点与本地开发；生产构建的内容脚本不会注入 localhost，这里留着只为联调 */
+function isMigrationOrigin(origin: string): boolean {
+  try {
+    const { protocol, hostname } = new URL(origin);
+
+    if (protocol !== 'https:' && protocol !== 'http:') {
+      return false;
+    }
+
+    return [
+      'www.998244353.best',
+      '998244353.best',
+      'www.998244353.cn',
+      '998244353.cn',
+      'localhost',
+      '127.0.0.1',
+    ].includes(hostname);
+  } catch {
+    return false;
+  }
+}
+
 function handleMessage(
   message: Message | any,
   sender: Runtime.MessageSender,
@@ -1809,6 +2024,130 @@ function handleMessage(
     readUnofficialRanks(message.contestId, message.handles)
       .then(result => sendResponse(result))
       .catch(() => sendResponse({ ok: false, reason: 'page', source: '', ranks: [] }));
+
+    return true;
+  }
+
+  // 跨域名迁移（2026-12 加）：只在两个站点之间暂存 / 窥视 / 取回 / 清除一份快照。
+  // 来源不信任网页递来的值，一律从 sender.url 重新取；只接受顶层页面（frameId === 0），
+  // 防止页面里的第三方 iframe 探测内容或清空快照。
+  if (
+    message.action === 'cp-migrate-push' ||
+    message.action === 'cp-migrate-peek' ||
+    message.action === 'cp-migrate-pull' ||
+    message.action === 'cp-migrate-clear'
+  ) {
+    const origin = senderOrigin(sender);
+
+    if (sender.frameId !== 0 || !isMigrationOrigin(origin)) {
+      sendResponse({ ok: false, reason: 'forbidden' });
+      return true;
+    }
+
+    if (message.action === 'cp-migrate-push') {
+      if (typeof message.snapshot !== 'string' || message.snapshot.length === 0) {
+        sendResponse({ ok: false, reason: 'invalid' });
+        return true;
+      }
+
+      const meta: MigrateMeta = {
+        snapshotId: newMigrateId(),
+        fromOrigin: origin,
+        createdAt: Date.now(),
+        fileCount: integerOrZero(message.fileCount),
+        settingCount: integerOrZero(message.settingCount),
+        schemaVersion: integerOrZero(message.schemaVersion),
+        byteSize: 0,
+        encoding: message.encoding === 'gzip' ? 'gzip' : 'plain',
+      };
+
+      writeMigrate(meta, message.snapshot)
+        .then(sendResponse)
+        .catch(() => sendResponse({ ok: false, reason: 'failed' }));
+
+      return true;
+    }
+
+    // 轻量握手：只读 meta。同源（源域名自己刷新）直接回 same-origin，不删快照；
+    // 过期由 readMigrateMeta 顺手清掉两个键，这里照常回 empty。
+    if (message.action === 'cp-migrate-peek') {
+      readMigrateMeta()
+        .then(meta => {
+          if (meta === null) {
+            sendResponse({ ok: false, reason: 'empty' });
+            return;
+          }
+
+          if (meta.fromOrigin === origin) {
+            sendResponse({ ok: false, reason: 'same-origin', meta });
+            return;
+          }
+
+          sendResponse({ ok: true, meta });
+        })
+        .catch(() => sendResponse({ ok: false, reason: 'failed' }));
+
+      return true;
+    }
+
+    const snapshotId = typeof message.snapshotId === 'string' ? message.snapshotId : '';
+
+    if (!snapshotId) {
+      sendResponse({ ok: false, reason: 'invalid' });
+      return true;
+    }
+
+    if (message.action === 'cp-migrate-pull') {
+      readMigrateMeta()
+        .then(async meta => {
+          if (meta === null) {
+            sendResponse({ ok: false, reason: 'empty' });
+            return;
+          }
+
+          // 快照已经被新的 push 替换：旧标签页手里的 id 不该读到 / 删掉新的一份
+          if (meta.snapshotId !== snapshotId) {
+            sendResponse({ ok: false, reason: 'stale', meta });
+            return;
+          }
+
+          // 源域名不能读取自己推的快照：它应该到另一个域名去导入
+          if (meta.fromOrigin === origin) {
+            sendResponse({ ok: false, reason: 'same-origin', meta });
+            return;
+          }
+
+          const snapshot = await readMigrateSnapshot();
+
+          if (snapshot === null) {
+            sendResponse({ ok: false, reason: 'invalid' });
+            return;
+          }
+
+          sendResponse({ ok: true, meta, snapshot });
+        })
+        .catch(() => sendResponse({ ok: false, reason: 'failed' }));
+
+      return true;
+    }
+
+    // clear：核对 snapshotId 才删；没有快照时是幂等的成功
+    readMigrateMeta()
+      .then(async meta => {
+        if (meta === null) {
+          sendResponse({ ok: true, cleared: false });
+          return;
+        }
+
+        if (meta.snapshotId !== snapshotId) {
+          sendResponse({ ok: false, reason: 'stale', meta });
+          return;
+        }
+
+        await clearMigrate();
+        sendResponse({ ok: true, cleared: true });
+      })
+      .catch(() => sendResponse({ ok: false, reason: 'failed' }));
 
     return true;
   }
